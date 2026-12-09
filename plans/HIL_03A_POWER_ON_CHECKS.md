@@ -1,6 +1,6 @@
 # HIL 3A: Power-on and torque checks
 
-Max 30 words per topic, plus commands. One-time gate before `HIL_03_LEADER_FOLLOWER_TESTS.md`. Ubuntu partition, `chess-arm` env, arms unplugged. No Hub login or cameras needed.
+Max 30 words per topic, plus commands. One-time gate before `HIL_03_LEADER_FOLLOWER_TESTS.md`. Ubuntu partition, `chess-arm` env, arms unplugged. No Hub login or cameras needed. Run from any folder: every path here is absolute or environment-based.
 
 ## 1. One-time permissions
 `dialout` and `video` are empty on this box, so ports will fail. Add yourself, then log out and back in.
