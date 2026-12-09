@@ -6,6 +6,7 @@ joint, then disconnects without changing torque. Safe to run at power-on.
 
 Usage:
     env -u PYTHONPATH python scripts/torque_check.py <port>
+    env -u PYTHONPATH python scripts/torque_check.py --scan <port>
 
 Prefer a stable path, e.g. /dev/serial/by-id/usb-1a86_USB_Single_Serial_*-if00.
 Run inside the chess-arm conda env. Nothing is written to the servos.
@@ -27,10 +28,29 @@ JOINTS = {
 }
 
 
+def scan(port: str) -> int:
+    found = FeetechMotorsBus.scan_port(port)
+    if not found:
+        print("\nNo motors answered at any baud rate.")
+        print("Check the servo power supply, then reseat the daisy-chain cables.")
+        return 1
+    print(f"\nResponding IDs by baud rate: {found}")
+    print("Expect all six IDs (1-6) on the same baud rate.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("port", help="serial port, preferably a /dev/serial/by-id path")
+    parser.add_argument(
+        "--scan",
+        action="store_true",
+        help="probe every baud rate for responding motor IDs, then exit",
+    )
     args = parser.parse_args()
+
+    if args.scan:
+        return scan(args.port)
 
     bus = FeetechMotorsBus(
         port=args.port,
@@ -39,7 +59,21 @@ def main() -> int:
             for name, motor_id in JOINTS.items()
         },
     )
-    bus.connect()
+
+    try:
+        bus.connect()
+    except (RuntimeError, ConnectionError) as exc:
+        print(f"Could not reach all six servos on {args.port}.\n", file=sys.stderr)
+        print(exc, file=sys.stderr)
+        print(
+            "\nCheck the arm's servo power supply, then power off and reseat "
+            "every daisy-chain cable. Retry with --scan to list IDs per baud rate.",
+            file=sys.stderr,
+        )
+        if bus.is_connected:
+            bus.disconnect(disable_torque=False)
+        return 2
+
     try:
         torque = bus.sync_read("Torque_Enable", normalize=False)
         position = bus.sync_read("Present_Position", normalize=False)
