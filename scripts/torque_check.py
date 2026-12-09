@@ -34,6 +34,7 @@ JOINTS = {
     "wrist_roll": 5,
     "gripper": 6,
 }
+VOLTAGE_ADDR = 62  # Present_Voltage, 0.1 V units on the STS3215
 
 
 def make_motors() -> dict[str, Motor]:
@@ -51,11 +52,22 @@ def arm_ports() -> list[Path]:
     return sorted(BY_ID.glob(PORT_GLOB))
 
 
+def read_voltages(bus: FeetechMotorsBus) -> dict[str, float]:
+    """Read Present_Voltage per joint, ignoring status errors like undervoltage."""
+    volts = {}
+    for name, motor in bus.motors.items():
+        value, comm, _ = bus._read(VOLTAGE_ADDR, 1, motor.id, raise_on_error=False)
+        if bus._is_comm_success(comm):
+            volts[name] = value / 10.0
+    return volts
+
+
 def read_arm(port: str):
-    """Return (found ids, torque, position, error). All reads, no writes."""
+    """Return (found ids, torque, position, volts, error). All reads, no writes."""
     bus = FeetechMotorsBus(port=port, motors=make_motors())
     found: dict[int, int] = {}
     torque = position = None
+    volts: dict[str, float] = {}
     error = None
     try:
         try:
@@ -64,13 +76,14 @@ def read_arm(port: str):
             error = str(exc).splitlines()[0]
         if bus.is_connected:
             found = bus.broadcast_ping() or {}
+            volts = read_voltages(bus)
         if bus.is_connected and error is None:
             torque = bus.sync_read("Torque_Enable", normalize=False)
             position = bus.sync_read("Present_Position", normalize=False)
     finally:
         if bus.is_connected:
             bus.disconnect(disable_torque=False)
-    return found, torque, position, error
+    return found, torque, position, volts, error
 
 
 def scan(port: str) -> int:
@@ -85,22 +98,28 @@ def scan(port: str) -> int:
 
 
 def check_one(port: str) -> bool:
-    found, torque, position, error = read_arm(port)
+    found, torque, position, volts, error = read_arm(port)
     path = Path(port)
     print(f"\nPort:   {path.name}")
     print(f"Serial: {serial_of(path)}")
 
     if torque is None or len(found) != 6:
         ids = f" (IDs {sorted(found)})" if found else ""
-        print(f"Motors: {len(found)}/6 found{ids}")
+        print(f"Motors: {len(volts)}/6 responding{ids}")
+        if volts:
+            avg = sum(volts.values()) / len(volts)
+            print(f"Volts:  {avg:.1f} V average")
+            if avg < 4.8:
+                print("Voltage is low; check the servo power supply and USB path.")
         if error:
             print(f"Error:  {error}")
-        print("Check the servo power supply and reseat the daisy-chain cables.")
+        print("Reseat the daisy-chain cables and check the power input.")
         print(f"Probe baud rates: python {sys.argv[0]} --scan {port}")
         return False
 
     for name in JOINTS:
-        print(f"{name:13} torque={torque[name]} pos={position[name]:4}")
+        measured = f"{volts[name]:.1f}V" if name in volts else "?"
+        print(f"{name:13} torque={torque[name]} pos={position[name]:4} volts={measured}")
     locked = [name for name in JOINTS if torque[name]]
     if locked:
         print(f"Torque enabled on: {', '.join(locked)}")
@@ -117,14 +136,19 @@ def check_all() -> int:
 
     rows = []
     for port in ports:
-        found, torque, _, _ = read_arm(str(port))
+        found, torque, _, volts, _ = read_arm(str(port))
         healthy = len(found) == 6 and torque is not None
+        avg = sum(volts.values()) / len(volts) if volts else 0.0
         if healthy:
             locked = [name for name in JOINTS if torque[name]]
             state = "all limp" if not locked else "LOCKED: " + ", ".join(locked)
+            state += f", {avg:.1f}V"
+        elif volts:
+            state = f"{len(volts)}/6 responding, {avg:.1f}V"
+            if avg < 4.8:
+                state += " (low voltage)"
         else:
-            ids = f" (IDs {sorted(found)})" if found else ""
-            state = f"{len(found)}/6 motors{ids}"
+            state = "no reply"
         rows.append((port, healthy, state))
 
     width = max(len(port.name) for port in ports)
