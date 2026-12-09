@@ -11,3 +11,8 @@ A physical chess-playing SO-101 robot arm for a small electronic-art exhibition,
 - LeRobot pinned at 0.6.1, Python 3.12, torch 2.11.0 (see `env/environment.yml`). Check commands against the pinned version, not the latest docs.
 - Development machine: Windows laptop, RTX 3070 Laptop GPU (8 GB), using WSL2.
 - Large data and models go to private Hugging Face Hub repos, never into git.
+
+## Git workflow
+- `main` is the only long-lived branch and the remote default.
+- HIL guides (`plans/HIL_*.md`) and note fixes commit straight to `main`.
+- Development work goes on `feature/<short-name>`, one purpose per branch, merged back when it works.
