@@ -35,6 +35,8 @@ JOINTS = {
     "gripper": 6,
 }
 VOLTAGE_ADDR = 62  # Present_Voltage, 0.1 V units on the STS3215
+LOW_VOLTS = 4.8
+HIGH_VOLTS = 8.4
 
 
 def make_motors() -> dict[str, Motor]:
@@ -109,8 +111,10 @@ def check_one(port: str) -> bool:
         if volts:
             avg = sum(volts.values()) / len(volts)
             print(f"Volts:  {avg:.1f} V average")
-            if avg < 4.8:
+            if avg < LOW_VOLTS:
                 print("Voltage is low; check the servo power supply and USB path.")
+            elif avg > HIGH_VOLTS:
+                print(f"STOP: overvoltage. Power off and fit the correct supply.")
         if error:
             print(f"Error:  {error}")
         print("Reseat the daisy-chain cables and check the power input.")
@@ -120,6 +124,10 @@ def check_one(port: str) -> bool:
     for name in JOINTS:
         measured = f"{volts[name]:.1f}V" if name in volts else "?"
         print(f"{name:13} torque={torque[name]} pos={position[name]:4} volts={measured}")
+    if volts:
+        avg = sum(volts.values()) / len(volts)
+        if avg < LOW_VOLTS or avg > HIGH_VOLTS:
+            print(f"WARNING: {avg:.1f} V is outside the expected range.")
     locked = [name for name in JOINTS if torque[name]]
     if locked:
         print(f"Torque enabled on: {', '.join(locked)}")
@@ -145,8 +153,10 @@ def check_all() -> int:
             state += f", {avg:.1f}V"
         elif volts:
             state = f"{len(volts)}/6 responding, {avg:.1f}V"
-            if avg < 4.8:
+            if avg < LOW_VOLTS:
                 state += " (low voltage)"
+            elif avg > HIGH_VOLTS:
+                state += " (OVERVOLTAGE)"
         else:
             state = "no reply"
         rows.append((port, healthy, state))
