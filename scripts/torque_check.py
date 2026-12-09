@@ -1,23 +1,31 @@
 #!/usr/bin/env python
-"""Read-only torque and position check for an SO-101 arm.
+"""Read-only health check for SO-101 arms.
 
-Connects to the servo bus, prints Torque_Enable and Present_Position for every
-joint, then disconnects without changing torque. Safe to run at power-on.
+Modes:
+    <port>        one arm: torque and position for every joint
+    --all         every connected arm: one summary line per port
+    --identify    unplug/replug helper to name a cable, then test all
+    --scan <port> probe every baud rate for motor IDs (silent bus)
 
 Usage:
+    env -u PYTHONPATH python scripts/torque_check.py --all
+    env -u PYTHONPATH python scripts/torque_check.py --identify
     env -u PYTHONPATH python scripts/torque_check.py <port>
     env -u PYTHONPATH python scripts/torque_check.py --scan <port>
 
-Prefer a stable path, e.g. /dev/serial/by-id/usb-1a86_USB_Single_Serial_*-if00.
-Run inside the chess-arm conda env. Nothing is written to the servos.
+Nothing is written to the servos.
 """
 
 import argparse
 import sys
+import time
+from pathlib import Path
 
 from lerobot.motors import Motor, MotorNormMode
 from lerobot.motors.feetech import FeetechMotorsBus
 
+BY_ID = Path("/dev/serial/by-id")
+PORT_GLOB = "usb-1a86_USB_Single_Serial_*"
 JOINTS = {
     "shoulder_pan": 1,
     "shoulder_lift": 2,
@@ -26,6 +34,43 @@ JOINTS = {
     "wrist_roll": 5,
     "gripper": 6,
 }
+
+
+def make_motors() -> dict[str, Motor]:
+    return {
+        name: Motor(motor_id, "sts3215", MotorNormMode.RANGE_M100_100)
+        for name, motor_id in JOINTS.items()
+    }
+
+
+def serial_of(port: Path) -> str:
+    return port.name.rsplit("_", 1)[-1].removesuffix("-if00")
+
+
+def arm_ports() -> list[Path]:
+    return sorted(BY_ID.glob(PORT_GLOB))
+
+
+def read_arm(port: str):
+    """Return (found ids, torque, position, error). All reads, no writes."""
+    bus = FeetechMotorsBus(port=port, motors=make_motors())
+    found: dict[int, int] = {}
+    torque = position = None
+    error = None
+    try:
+        try:
+            bus.connect()
+        except (RuntimeError, ConnectionError) as exc:
+            error = str(exc).splitlines()[0]
+        if bus.is_connected:
+            found = bus.broadcast_ping() or {}
+        if bus.is_connected and error is None:
+            torque = bus.sync_read("Torque_Enable", normalize=False)
+            position = bus.sync_read("Present_Position", normalize=False)
+    finally:
+        if bus.is_connected:
+            bus.disconnect(disable_torque=False)
+    return found, torque, position, error
 
 
 def scan(port: str) -> int:
@@ -39,55 +84,114 @@ def scan(port: str) -> int:
     return 0
 
 
+def check_one(port: str) -> bool:
+    found, torque, position, error = read_arm(port)
+    path = Path(port)
+    print(f"\nPort:   {path.name}")
+    print(f"Serial: {serial_of(path)}")
+
+    if torque is None or len(found) != 6:
+        ids = f" (IDs {sorted(found)})" if found else ""
+        print(f"Motors: {len(found)}/6 found{ids}")
+        if error:
+            print(f"Error:  {error}")
+        print("Check the servo power supply and reseat the daisy-chain cables.")
+        print(f"Probe baud rates: python {sys.argv[0]} --scan {port}")
+        return False
+
+    for name in JOINTS:
+        print(f"{name:13} torque={torque[name]} pos={position[name]:4}")
+    locked = [name for name in JOINTS if torque[name]]
+    if locked:
+        print(f"Torque enabled on: {', '.join(locked)}")
+    else:
+        print("All joints limp (torque off).")
+    return True
+
+
+def check_all() -> int:
+    ports = arm_ports()
+    if not ports:
+        print("No arm ports found under /dev/serial/by-id.")
+        return 1
+
+    rows = []
+    for port in ports:
+        found, torque, _, _ = read_arm(str(port))
+        healthy = len(found) == 6 and torque is not None
+        if healthy:
+            locked = [name for name in JOINTS if torque[name]]
+            state = "all limp" if not locked else "LOCKED: " + ", ".join(locked)
+        else:
+            ids = f" (IDs {sorted(found)})" if found else ""
+            state = f"{len(found)}/6 motors{ids}"
+        rows.append((port, healthy, state))
+
+    width = max(len(port.name) for port in ports)
+    print(f"{'PORT':<{width}}  {'SERIAL':<12}  RESULT")
+    for port, _, state in rows:
+        print(f"{port.name:<{width}}  {serial_of(port):<12}  {state}")
+    return 0 if all(healthy for _, healthy, _ in rows) else 1
+
+
+def identify() -> int:
+    before = set(arm_ports())
+    if not before:
+        print("No arm ports found. Plug at least one arm in and retry.")
+        return 1
+
+    print("Connected now:")
+    for port in sorted(before):
+        print(f"  {port.name}  (serial {serial_of(port)})")
+
+    input("\nUnplug ONE arm's USB cable, then press Enter...")
+    deadline = time.monotonic() + 5
+    after = before
+    while after == before and time.monotonic() < deadline:
+        time.sleep(0.2)
+        after = set(arm_ports())
+
+    gone = before - after
+    if len(gone) != 1:
+        print("Could not see exactly one port disappear. Replug it and retry.")
+        return 1
+
+    port = next(iter(gone))
+    print(f"\nRemoved: {port.name}")
+    print(f"Serial {serial_of(port)} is the arm you just unplugged.")
+
+    input("\nReplug that cable, then press Enter...")
+    deadline = time.monotonic() + 10
+    while port not in set(arm_ports()) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    if port not in set(arm_ports()):
+        print("Port has not reappeared yet; check the cable.")
+        return 1
+
+    print("Port is back. Testing both arms:")
+    return check_all()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("port", help="serial port, preferably a /dev/serial/by-id path")
-    parser.add_argument(
-        "--scan",
-        action="store_true",
-        help="probe every baud rate for responding motor IDs, then exit",
-    )
+    parser.add_argument("port", nargs="?", help="serial port, preferably a /dev/serial/by-id path")
+    parser.add_argument("--all", action="store_true", help="test every connected arm port")
+    parser.add_argument("--identify", action="store_true", help="unplug/replug helper to name a cable")
+    parser.add_argument("--scan", action="store_true", help="probe every baud rate for motor IDs")
     args = parser.parse_args()
 
+    if args.identify:
+        return identify()
+    if args.all:
+        return check_all()
     if args.scan:
+        if not args.port:
+            parser.error("--scan needs a port")
         return scan(args.port)
+    if not args.port:
+        parser.error("give a port, or use --all / --identify")
 
-    bus = FeetechMotorsBus(
-        port=args.port,
-        motors={
-            name: Motor(motor_id, "sts3215", MotorNormMode.RANGE_M100_100)
-            for name, motor_id in JOINTS.items()
-        },
-    )
-
-    try:
-        bus.connect()
-    except (RuntimeError, ConnectionError) as exc:
-        print(f"Could not reach all six servos on {args.port}.\n", file=sys.stderr)
-        print(exc, file=sys.stderr)
-        print(
-            "\nCheck the arm's servo power supply, then power off and reseat "
-            "every daisy-chain cable. Retry with --scan to list IDs per baud rate.",
-            file=sys.stderr,
-        )
-        if bus.is_connected:
-            bus.disconnect(disable_torque=False)
-        return 2
-
-    try:
-        torque = bus.sync_read("Torque_Enable", normalize=False)
-        position = bus.sync_read("Present_Position", normalize=False)
-        for name in JOINTS:
-            print(f"{name:13} torque={torque[name]} pos={position[name]:4}")
-
-        locked = [name for name in JOINTS if torque[name]]
-        if locked:
-            print(f"\nTorque enabled on: {', '.join(locked)}")
-        else:
-            print("\nAll joints limp (torque off).")
-        return 0
-    finally:
-        bus.disconnect(disable_torque=False)
+    return 0 if check_one(args.port) else 2
 
 
 if __name__ == "__main__":
